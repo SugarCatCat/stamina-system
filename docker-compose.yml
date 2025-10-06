@@ -1,0 +1,155 @@
+version: '3.8'
+
+services:
+  # 体力系统服务
+  stamina-system:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: stamina-system:latest
+    container_name: stamina-system
+    ports:
+      - "8080:8080"  # HTTP API端口
+      - "9090:9090"  # 监控指标端口
+    environment:
+      - GO_ENV=production
+      - REDIS_URL=redis://redis:6379
+    volumes:
+      - ./config:/app/config:ro
+      - ./logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Redis服务
+  redis:
+    image: redis:7.0-alpine
+    container_name: stamina-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+      - ./deployments/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: redis-server /usr/local/etc/redis/redis.conf
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  # Redis集群（可选）
+  redis-cluster:
+    image: redis:7.0-alpine
+    container_name: stamina-redis-cluster
+    ports:
+      - "7000-7005:7000-7005"
+    volumes:
+      - redis-cluster-data:/data
+    command: >
+      sh -c "
+        mkdir -p /data/7000 /data/7001 /data/7002 /data/7003 /data/7004 /data/7005 &&
+        redis-server --port 7000 --cluster-enabled yes --cluster-config-file nodes-7000.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7000.aof --dbfilename dump-7000.rdb --logfile /data/7000/redis-7000.log --daemonize yes &&
+        redis-server --port 7001 --cluster-enabled yes --cluster-config-file nodes-7001.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7001.aof --dbfilename dump-7001.rdb --logfile /data/7001/redis-7001.log --daemonize yes &&
+        redis-server --port 7002 --cluster-enabled yes --cluster-config-file nodes-7002.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7002.aof --dbfilename dump-7002.rdb --logfile /data/7002/redis-7002.log --daemonize yes &&
+        redis-server --port 7003 --cluster-enabled yes --cluster-config-file nodes-7003.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7003.aof --dbfilename dump-7003.rdb --logfile /data/7003/redis-7003.log --daemonize yes &&
+        redis-server --port 7004 --cluster-enabled yes --cluster-config-file nodes-7004.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7004.aof --dbfilename dump-7004.rdb --logfile /data/7004/redis-7004.log --daemonize yes &&
+        redis-server --port 7005 --cluster-enabled yes --cluster-config-file nodes-7005.conf --cluster-node-timeout 5000 --appendonly yes --appendfilename appendonly-7005.aof --dbfilename dump-7005.rdb --logfile /data/7005/redis-7005.log --daemonize yes &&
+        sleep 5 &&
+        echo 'yes' | redis-cli --cluster create 127.0.0.1:7000 127.0.0.1:7001 127.0.0.1:7002 127.0.0.1:7003 127.0.0.1:7004 127.0.0.1:7005 --cluster-replicas 1 &&
+        tail -f /data/700*/redis-700*.log
+      "
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    profiles:
+      - cluster
+
+  # Prometheus监控（可选）
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: stamina-prometheus
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./deployments/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    profiles:
+      - monitoring
+
+  # Grafana仪表板（可选）
+  grafana:
+    image: grafana/grafana:latest
+    container_name: stamina-grafana
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deployments/grafana/provisioning:/etc/grafana/provisioning:ro
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin123
+      - GF_USERS_ALLOW_SIGN_UP=false
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    profiles:
+      - monitoring
+
+  # Nginx负载均衡器（可选）
+  nginx:
+    image: nginx:alpine
+    container_name: stamina-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deployments/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./deployments/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - stamina-system
+    restart: unless-stopped
+    networks:
+      - stamina-network
+    profiles:
+      - loadbalancer
+
+# 网络配置
+networks:
+  stamina-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+# 数据卷
+volumes:
+  redis-data:
+    driver: local
+  redis-cluster-data:
+    driver: local
+  prometheus-data:
+    driver: local
+  grafana-data:
+    driver: local
